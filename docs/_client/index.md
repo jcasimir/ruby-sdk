@@ -25,6 +25,7 @@ This class supports:
 - Resource template listing via the `resources/templates/list` method (`MCP::Client#resource_templates`)
 - Resource reading via the `resources/read` method (`MCP::Client#read_resource`)
 - Skills (SEP-2640) via the `skills/list` and `skills/get` methods and digest-verified reads (`MCP::Client#list_skills`, `#get_skill`, `#read_skill_resource`), see [Skills](/extensions/skills/)
+- Tasks (SEP-2663) via the `tasks/get`, `tasks/update`, and `tasks/cancel` methods (`MCP::Client#get_task`, `#update_task`, `#cancel_task`) and polling to completion (`#await_task`), see [Tasks](/extensions/tasks/)
 - Prompt listing via the `prompts/list` method (`MCP::Client#prompts`)
 - Prompt retrieval via the `prompts/get` method (`MCP::Client#get_prompt`)
 - Completion requests via the `completion/complete` method (`MCP::Client#complete`); see [Completion](/server/completion/)
