@@ -378,6 +378,149 @@ module Conformance
       end
     end
 
+    # SEP-2663 (Tasks extension) fixtures. The `tasks-*` scenarios name these tools; the ones with `task_support`
+    # run as tasks for a request that declares `io.modelcontextprotocol/tasks`, and synchronously otherwise.
+    module TaskFixtures
+      module_function
+
+      # An `elicitation/create` input request asking for the fields of `properties`.
+      def elicitation(message, properties)
+        {
+          method: "elicitation/create",
+          params: {
+            message: message,
+            requestedSchema: { type: "object", properties: properties },
+          },
+        }
+      end
+
+      def text(value)
+        MCP::Tool::Response.new([MCP::Content::Text.new(value).to_h])
+      end
+    end
+
+    class Greet < MCP::Tool
+      tool_name "greet"
+      description "A synchronous tool that greets by name (SEP-2663 sync-only fixture)"
+      input_schema(properties: { name: { type: "string" } }, required: ["name"])
+
+      class << self
+        def call(name:)
+          TaskFixtures.text("Hello, #{name}!")
+        end
+      end
+    end
+
+    class SlowCompute < MCP::Tool
+      tool_name "slow_compute"
+      description "Sleeps for `seconds` then returns; runs as a task when the client opts in (SEP-2663)"
+      input_schema(properties: { seconds: { type: "number" }, label: { type: "string" } })
+      task_support :optional
+
+      class << self
+        def call(server_context:, seconds: 0, label: nil)
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds.to_f
+          # Sleeps in slices so `tasks/cancel` settles the task promptly.
+          while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+            server_context.raise_if_cancelled!
+            sleep(0.05)
+          end
+
+          TaskFixtures.text("Computed #{label || "result"} after #{seconds}s")
+        end
+      end
+    end
+
+    class FailingJob < MCP::Tool
+      tool_name "failing_job"
+      description "Returns a tool execution error after about a second; requires the Tasks extension (SEP-2663)"
+      task_support :required
+
+      class << self
+        def call(server_context:)
+          sleep(1) unless server_context.cancelled?
+          MCP::Tool::Response.new([MCP::Content::Text.new("The job failed").to_h], error: true)
+        end
+      end
+    end
+
+    class ProtocolErrorJob < MCP::Tool
+      tool_name "protocol_error_job"
+      description "Raises, which fails the task with a JSON-RPC internal error (SEP-2663)"
+      task_support :optional
+
+      class << self
+        def call
+          raise "protocol_error_job always fails"
+        end
+      end
+    end
+
+    class ConfirmDelete < MCP::Tool
+      tool_name "confirm_delete"
+      description "Asks for confirmation through the task's inputRequests before deleting `filename` (SEP-2663)"
+      input_schema(properties: { filename: { type: "string" } }, required: ["filename"])
+      task_support :optional
+
+      class << self
+        def call(filename:, server_context:)
+          answer = Mrtr.accepted_content(server_context.input_response("confirm"))
+          unless answer
+            return MCP::Server::InputRequiredResult.new(
+              input_requests: {
+                confirm: TaskFixtures.elicitation("Delete #{filename}?", confirm: { type: "boolean" }),
+              },
+            )
+          end
+
+          TaskFixtures.text(Mrtr.read(answer, :confirm) == false ? "Kept #{filename}" : "Deleted #{filename}")
+        end
+      end
+    end
+
+    class MultiInput < MCP::Tool
+      tool_name "multi_input"
+      description "Asks for two inputs at once, so two inputRequests are outstanding together (SEP-2663)"
+      task_support :optional
+
+      class << self
+        def call(server_context:)
+          first = Mrtr.accepted_content(server_context.input_response("first"))
+          second = Mrtr.accepted_content(server_context.input_response("second"))
+          if first.nil? || second.nil?
+            schema = { name: { type: "string" }, confirm: { type: "boolean" } }
+            requests = {}
+            requests[:first] = TaskFixtures.elicitation("First input", schema) unless first
+            requests[:second] = TaskFixtures.elicitation("Second input", schema) unless second
+            return MCP::Server::InputRequiredResult.new(input_requests: requests)
+          end
+
+          TaskFixtures.text("Received #{Mrtr.read(first, :name)} and #{Mrtr.read(second, :name)}")
+        end
+      end
+    end
+
+    class TestToolWithTask < MCP::Tool
+      tool_name "test_tool_with_task"
+      description "Gathers a name through SEP-2322 input_required, then continues as a task (SEP-2663 composition)"
+
+      class << self
+        def call(server_context:)
+          content = Mrtr.accepted_content(server_context.input_response("user_name"))
+          name = content && Mrtr.read(content, :name)
+          unless name.is_a?(String)
+            return MCP::Server::InputRequiredResult.new(
+              input_requests: { user_name: TaskFixtures.elicitation("What is your name?", name: { type: "string" }) },
+            )
+          end
+
+          server_context.run_task(required: true) do
+            TaskFixtures.text("Hello, #{name}! Your task is complete.")
+          end
+        end
+      end
+    end
+
     class TestInputRequiredResultElicitation < MCP::Tool
       tool_name "test_input_required_result_elicitation"
       description "A tool that asks for the user's name through an input_required result (SEP-2322)"
@@ -968,6 +1111,13 @@ module Conformance
           Tools::TestLoggingTool,
           Tools::TestTriggerToolChange,
           Tools::TestTriggerPromptChange,
+          Tools::Greet,
+          Tools::SlowCompute,
+          Tools::FailingJob,
+          Tools::ProtocolErrorJob,
+          Tools::ConfirmDelete,
+          Tools::MultiInput,
+          Tools::TestToolWithTask,
         ],
         prompts: [
           Prompts::TestSimplePrompt,
@@ -983,6 +1133,8 @@ module Conformance
         # within one server process, and sealing keeps the fixture's `requestState` values
         # tamper-evident without any tool-level verification code.
         request_state_security: MCP::Server::RequestStateSecurity.new(key: SecureRandom.bytes(32)),
+        # SEP-2663: the `tasks-*` scenarios poll every 200ms, so a short suggested interval keeps them quick.
+        tasks: MCP::Tasks::Manager.new(poll_interval_ms: 200),
         capabilities: {
           tools: { listChanged: true },
           prompts: { listChanged: true },
