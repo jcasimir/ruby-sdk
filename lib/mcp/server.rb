@@ -18,6 +18,7 @@ require_relative "server/pagination"
 require_relative "server/pending_response"
 require_relative "server/request_state_security"
 require_relative "server/transports"
+require_relative "tasks"
 
 module MCP
   class ToolNotUnique < StandardError
@@ -187,6 +188,8 @@ module MCP
 
     attr_accessor :description, :name, :title, :version, :website_url, :instructions, :tools, :prompts, :server_context, :configuration, :transport, :logging_message_notification
     attr_reader :icons, :resources, :resource_templates, :page_size, :client_capabilities, :ttl_ms, :cache_scope, :request_state_security, :capabilities
+    # The `MCP::Tasks::Manager` serving the Tasks extension (SEP-2663), or nil when the server does not serve it.
+    attr_reader :tasks
     # The skills registered with `skills:` as a frozen Array (an empty one when only `skills_handlers` configured
     # the extension), or nil when the server serves no skills.
     attr_reader :skills
@@ -226,6 +229,7 @@ module MCP
       cache_scope: nil,
       request_state_security: nil,
       input_required_legacy_shim: true,
+      tasks: nil,
       transport: nil
     )
       @description = description
@@ -273,6 +277,8 @@ module MCP
       # Accept either a plain Hash or an `MCP::Server::Capabilities` builder, normalized before `validate!`
       # so the Skills extension rules see the final Hash.
       @capabilities = normalize_capabilities(capabilities)
+      # Tasks extension (SEP-2663): `true` serves it with the defaults of `MCP::Tasks::Manager`.
+      @tasks = normalize_tasks(tasks)
 
       validate!
 
@@ -298,6 +304,7 @@ module MCP
         Methods::COMPLETION_COMPLETE => ->(_) { DEFAULT_COMPLETION_RESULT },
         Methods::LOGGING_SET_LEVEL => method(:configure_logging_level),
       }
+      register_tasks_handlers! if @tasks
       # The protocol's own request methods, as opposed to the notifications above and to custom methods
       # registered later: these need a request id to be run.
       @protocol_request_methods = @handlers.keys.reject { |name| Methods.notification?(name) }.freeze
@@ -341,8 +348,11 @@ module MCP
       end
     end
 
-    def define_tool(name: nil, title: nil, description: nil, input_schema: nil, output_schema: nil, annotations: nil, meta: nil, &block)
-      tool = Tool.define(name: name, title: title, description: description, input_schema: input_schema, output_schema: output_schema, annotations: annotations, meta: meta, &block)
+    def define_tool(name: nil, title: nil, description: nil, input_schema: nil, output_schema: nil, annotations: nil, meta: nil, task_support: nil, &block)
+      tool = Tool.define(
+        name: name, title: title, description: description, input_schema: input_schema, output_schema: output_schema,
+        annotations: annotations, meta: meta, task_support: task_support, &block
+      )
       tool_name = tool.name_value
 
       @tool_names << tool_name
@@ -666,6 +676,17 @@ module MCP
       end
     end
 
+    # The members of `task_ids` naming tasks that exist and that the requester may see, for the acknowledgement of
+    # a `subscriptions/listen` request asking for `notifications/tasks` (SEP-2663); empty when the server does not serve
+    # the Tasks extension. Public only so that `StreamableHTTPTransport` can call it.
+    #
+    # @api private
+    def subscribable_task_ids(task_ids, auth_info: nil)
+      return [] unless @tasks
+
+      @tasks.visible_task_ids(task_ids, auth_info: auth_info)
+    end
+
     def build_sampling_params(
       capabilities,
       messages:,
@@ -910,6 +931,12 @@ module MCP
           when Methods::LOGGING_SET_LEVEL
             validate_object_params!(params)
             configure_logging_level(params, session: session)
+          when Methods::TASKS_GET
+            @tasks.handle_get(params, envelope: envelope, auth_info: auth_info)
+          when Methods::TASKS_UPDATE
+            @tasks.handle_update(params, envelope: envelope, auth_info: auth_info)
+          when Methods::TASKS_CANCEL
+            @tasks.handle_cancel(params, envelope: envelope, auth_info: auth_info)
           else
             dispatch_optional_context_handler(@handlers[method], params, session: session, related_request_id: related_request_id, cancellation: cancellation, envelope: envelope, auth_info: auth_info)
           end
@@ -1598,6 +1625,18 @@ module MCP
         end
       end
 
+      # Tasks extension (SEP-2663): a tool that supports tasks runs as one only for a request that declares the extension
+      # in its own capabilities; the specification forbids answering `CreateTaskResult` to any other request.
+      if @tasks && (task_support = tool.respond_to?(:task_support_value) && tool.task_support_value)
+        if tasks_requested?(envelope)
+          return start_tool_task(tool, arguments, request, envelope: envelope, auth_info: auth_info, instrumentation_data: instrumentation_data)
+        elsif task_support == :required
+          instrumentation_data.merge!(error: :missing_required_client_capability)
+
+          raise MissingRequiredClientCapabilityError.new(Tasks.required_capabilities, request)
+        end
+      end
+
       progress_token = request.dig(:_meta, :progressToken) if request[:_meta].is_a?(Hash)
 
       response = call_tool_with_args(
@@ -1617,12 +1656,14 @@ module MCP
       # content fallback does not apply. The dispatch lambda serializes it.
       return response if response.is_a?(InputRequiredResult)
 
-      result = response.to_h
-      validate_tool_call_result!(tool, result)
-      serialize_structured_content_fallback(
-        result,
-        content_provided: response.respond_to?(:content_provided?) && response.content_provided?,
-      )
+      # The handler handed its work to a task with `server_context.run_task` (SEP-2663).
+      if response.is_a?(Tasks::CreateTaskResult)
+        instrumentation_data.merge!(task_id: response.task_id)
+
+        return response.to_h
+      end
+
+      finalize_tool_response(tool, response)
     rescue RequestHandlerError, CancelledError, OAuth::InsufficientScopeError
       # CancelledError is intentionally not wrapped so `handle_request` can turn it into
       # `JsonRpcHandler::NO_RESPONSE` per the MCP cancellation spec, and
@@ -1856,6 +1897,119 @@ module MCP
       end
     end
 
+    def normalize_tasks(value)
+      case value
+      when nil, false then nil
+      when true then Tasks::Manager.new
+      when Tasks::Manager then value
+      else raise ArgumentError, "tasks must be true or an MCP::Tasks::Manager (got #{value.class})."
+      end
+    end
+
+    def register_tasks_handlers!
+      [Methods::TASKS_GET, Methods::TASKS_UPDATE, Methods::TASKS_CANCEL].each do |method_name|
+        # Dispatched by `handle_request`, which hands the manager the request envelope and access token;
+        # the entries make the methods known to the dispatch and to `@protocol_request_methods`.
+        @handlers[method_name] = ->(_params) { raise NotImplementedError, "#{method_name} is dispatched by handle_request" }
+      end
+      @tasks.add_listener { |task| notify_task_status(task) }
+    end
+
+    # Sends `notifications/tasks` for a task that changed to the `subscriptions/listen` streams that asked for it.
+    # Only a transport serving those streams can deliver it, and it is never broadcast: a task's result belongs to
+    # whoever may poll for it.
+    def notify_task_status(task)
+      return unless @transport.respond_to?(:notify_task_status)
+
+      @transport.notify_task_status(task.to_detailed_h)
+    end
+
+    # Whether the request declares the Tasks extension in its own client capabilities. Only a modern request carries
+    # per-request capabilities, and the specification forbids returning `CreateTaskResult` without that declaration,
+    # whatever was declared before (an `initialize` handshake included).
+    def tasks_requested?(envelope)
+      !envelope.nil? && Tasks.client_supports?(envelope.client_capabilities)
+    end
+
+    # Runs a `task_support` tool as a task: the task is created (durably, before the response goes out) and the handler
+    # runs in the background, answering the `tools/call` with the `CreateTaskResult`.
+    def start_tool_task(tool, arguments, request, envelope:, auth_info:, instrumentation_data:)
+      context = server_context_with_meta(request, auth_info: auth_info)
+      task = start_task(tool, envelope: envelope, auth_info: auth_info) do |task_context:, cancellation:, input_responses:, request_state:|
+        call_tool_with_args(
+          tool,
+          arguments,
+          context,
+          cancellation: cancellation,
+          envelope: envelope,
+          auth_info: auth_info,
+          retry_fields: { input_responses: input_responses, request_state: request_state },
+          task: task_context,
+        )
+      end
+      instrumentation_data.merge!(task_id: task.task_id)
+
+      task.to_create_result_h
+    end
+
+    # What `server_context.run_task` calls to hand a handler's work to a task, or nil when the request cannot get
+    # a task (no `tasks:` configured, or the request did not declare the extension), in which case `run_task`
+    # runs the work inline.
+    def task_launcher(tool, context, envelope:, auth_info:)
+      return unless @tasks && tasks_requested?(envelope)
+
+      ->(work) do
+        task = start_task(tool, envelope: envelope, auth_info: auth_info) do |task_context:, cancellation:, input_responses:, request_state:|
+          work.call(ServerContext.new(
+            context,
+            progress: Progress.new(notification_target: nil, progress_token: nil),
+            notification_target: nil,
+            cancellation: cancellation,
+            envelope: envelope,
+            input_responses: input_responses,
+            request_state: request_state,
+            auth_info: auth_info,
+            task: task_context,
+          ))
+        end
+        Tasks::CreateTaskResult.new(task)
+      end
+    end
+
+    # Starts a task for a tool call whose work is the block. The work's result goes through the same validation and
+    # serialization as a synchronous tool result; an exception that is not already a JSON-RPC error fails the task with
+    # the internal error the synchronous call would have answered with.
+    #
+    # The work runs after the request has been answered, so it has no session: progress and log notifications are
+    # dropped, as the specification does not support them on tasks, and nested server-to-client requests are not
+    # available. Ask for client input by returning an `InputRequiredResult`, which parks the task in `input_required`.
+    def start_task(tool, envelope:, auth_info:, &work)
+      @tasks.start(
+        auth_info: auth_info,
+        client_capabilities: envelope.client_capabilities,
+        report_exception: method(:report_exception),
+      ) do |**work_args|
+        response = work.call(**work_args)
+        response.is_a?(InputRequiredResult) ? response : finalize_tool_response(tool, response)
+      rescue RequestHandlerError, CancelledError
+        raise
+      rescue OAuth::InsufficientScopeError => e
+        raise RequestHandlerError.new(e.message, nil, error_type: :invalid_request, original_error: e)
+      rescue => e
+        raise RequestHandlerError.new("Internal error calling tool #{tool.name_value}", nil, error_type: :internal_error, original_error: e)
+      end
+    end
+
+    # A tool's return value as the `CallToolResult` Hash sent to the client.
+    def finalize_tool_response(tool, response)
+      result = response.to_h
+      validate_tool_call_result!(tool, result)
+      serialize_structured_content_fallback(
+        result,
+        content_provided: response.respond_to?(:content_provided?) && response.content_provided?,
+      )
+    end
+
     def normalize_capabilities(value)
       case value
       when Capabilities then value.to_h
@@ -1871,6 +2025,20 @@ module MCP
     # removed (nothing serves it) and `resources` is ensured, when they are not it is absent. Only the nested
     # structures being modified are copied; the stored Hash is left as it is.
     def effective_capabilities
+      capabilities = skills_effective_capabilities
+      return capabilities unless @tasks
+
+      # A configured Tasks extension is always advertised, with the empty settings object the specification defines.
+      extensions = declared_extensions(capabilities)
+      return capabilities if extensions.keys.any? { |key| key.to_s == Tasks::EXTENSION_ID }
+
+      snapshot = capabilities.dup
+      snapshot.delete("extensions")
+      snapshot[:extensions] = extensions.merge(Tasks::EXTENSION_ID => {})
+      snapshot
+    end
+
+    def skills_effective_capabilities
       base = @capabilities
       extensions = declared_extensions(base)
       declared_keys = skills_extension_keys(extensions)
@@ -2224,7 +2392,7 @@ module MCP
       end
     end
 
-    def call_tool_with_args(tool, arguments, context, progress_token: nil, session: nil, related_request_id: nil, cancellation: nil, envelope: nil, auth_info: nil, retry_fields: nil)
+    def call_tool_with_args(tool, arguments, context, progress_token: nil, session: nil, related_request_id: nil, cancellation: nil, envelope: nil, auth_info: nil, retry_fields: nil, task: nil)
       # Transports parse incoming JSON with `symbolize_names: true`, so `arguments` already arrives symbolized
       # at every nesting level. This top-level transform only guards callers that hand in string-keyed top-level arguments;
       # it does not recurse, and nested object keys remain symbols. Tools therefore receive symbol keys all the way down.
@@ -2243,6 +2411,8 @@ module MCP
           input_responses: retry_fields&.fetch(:input_responses, nil),
           request_state: retry_fields&.fetch(:request_state, nil),
           auth_info: auth_info,
+          task: task,
+          task_launcher: task ? nil : task_launcher(tool, context, envelope: envelope, auth_info: auth_info),
         )
         tool.call(**args, server_context: server_context)
       else

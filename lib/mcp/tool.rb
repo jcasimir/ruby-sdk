@@ -16,6 +16,7 @@ module MCP
       attr_reader :icons_value
       attr_reader :annotations_value
       attr_reader :meta_value
+      attr_reader :task_support_value
 
       def call(*args, server_context: nil)
         raise NotImplementedError, "Subclasses must implement call"
@@ -44,6 +45,7 @@ module MCP
         subclass.instance_variable_set(:@output_schema_value, nil)
         subclass.instance_variable_set(:@annotations_value, nil)
         subclass.instance_variable_set(:@meta_value, nil)
+        subclass.instance_variable_set(:@task_support_value, nil)
       end
 
       def tool_name(value = NOT_SET)
@@ -118,6 +120,23 @@ module MCP
         end
       end
 
+      # Whether the tool runs as a task (SEP-2663) for a request that declares the `io.modelcontextprotocol/tasks` extension
+      # in its own client capabilities, on a server configured with `tasks:`. `:optional` runs it synchronously for any other
+      # request, `:required` refuses any other request with `-32021`, and `:forbidden` (the same as leaving it unset) never
+      # runs it as a task. The setting is server-side only: the extension defines no tool member for it.
+      def task_support(value = NOT_SET)
+        if value == NOT_SET
+          @task_support_value
+        else
+          value = value&.to_sym
+          unless value.nil? || Tasks::TASK_SUPPORT_VALUES.include?(value)
+            raise ArgumentError, "task_support must be one of #{Tasks::TASK_SUPPORT_VALUES.map(&:inspect).join(", ")} (got #{value.inspect})"
+          end
+
+          @task_support_value = value == :forbidden ? nil : value
+        end
+      end
+
       def annotations(hash = NOT_SET)
         if hash == NOT_SET
           @annotations_value
@@ -126,7 +145,7 @@ module MCP
         end
       end
 
-      def define(name: nil, title: nil, description: nil, icons: [], input_schema: nil, output_schema: nil, meta: nil, annotations: nil, &block)
+      def define(name: nil, title: nil, description: nil, icons: [], input_schema: nil, output_schema: nil, meta: nil, annotations: nil, task_support: nil, &block)
         Class.new(self) do
           tool_name name
           title title
@@ -136,6 +155,7 @@ module MCP
           meta meta
           output_schema output_schema
           self.annotations(annotations) if annotations
+          self.task_support(task_support) if task_support
           define_singleton_method(:call, &block) if block
         end.tap(&:validate!)
       end

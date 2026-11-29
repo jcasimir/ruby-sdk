@@ -19,7 +19,11 @@ module MCP
     # This reader is the canonical accessor; when the underlying context is a Hash the same value is also reachable as `server_context[:auth_info]`.
     attr_reader :auth_info
 
-    def initialize(context, progress:, notification_target:, related_request_id: nil, cancellation: nil, envelope: nil, input_responses: nil, request_state: nil, auth_info: nil)
+    # The `MCP::Tasks::TaskContext` of the task the handler is running under (SEP-2663), or nil when it is serving
+    # the request directly.
+    attr_reader :task
+
+    def initialize(context, progress:, notification_target:, related_request_id: nil, cancellation: nil, envelope: nil, input_responses: nil, request_state: nil, auth_info: nil, task: nil, task_launcher: nil)
       @context = context
       @progress = progress
       @notification_target = notification_target
@@ -29,6 +33,39 @@ module MCP
       @input_responses = input_responses
       @request_state = request_state
       @auth_info = auth_info
+      @task = task
+      @task_launcher = task_launcher
+    end
+
+    # Hands the rest of a tool call to a task (SEP-2663) and returns what the handler should return: when the request
+    # declares the `io.modelcontextprotocol/tasks` extension on a server configured with `tasks:`, the block runs in
+    # the background and the return value is the task's `MCP::Tasks::CreateTaskResult`; otherwise the block runs right away
+    # and its own return value comes back, so a client that did not opt in gets the ordinary result.
+    #
+    # The block receives the `MCP::ServerContext` to use from then on (in a task, one whose `task` is set and whose
+    # `cancelled?` follows `tasks/cancel`) and returns the tool result, or an `MCP::Server::InputRequiredResult`
+    # to ask the client for input. This is the per-request counterpart of a tool's `task_support` setting; it lets
+    # a handler gather input synchronously first (SEP-2322) and then decide to continue as a task.
+    #
+    # @example
+    #   def self.call(server_context:, **)
+    #     answer = server_context.input_response("confirm")
+    #     return MCP::Server::InputRequiredResult.new(input_requests: { confirm: ... }) unless answer
+    #
+    #     server_context.run_task do |task_server_context|
+    #       MCP::Tool::Response.new([{ type: "text", text: long_running_job(answer) }])
+    #     end
+    #   end
+    #
+    # With `required: true` the work never runs inline: a request that cannot get a task is refused with `-32021`
+    # (Missing Required Client Capability) naming the extension, as the specification asks of a server that cannot
+    # serve a request without a task.
+    def run_task(required: false, &block)
+      raise ArgumentError, "run_task requires a block" unless block
+      return @task_launcher.call(block) if @task_launcher
+      raise Server::MissingRequiredClientCapabilityError, Tasks.required_capabilities if required && @task.nil?
+
+      yield(self)
     end
 
     # Reads one entry of {#input_responses} by its `inputRequests` key, tolerating symbol or string keys.
