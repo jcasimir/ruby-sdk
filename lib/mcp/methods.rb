@@ -30,6 +30,12 @@ module MCP
     TOOLS_CALL = "tools/call"
     TOOLS_LIST = "tools/list"
 
+    # Tasks extension (SEP-2663, `io.modelcontextprotocol/tasks`): registered only when a server is configured
+    # with `tasks:`, so an unconfigured server answers `-32601`.
+    TASKS_GET = "tasks/get"
+    TASKS_UPDATE = "tasks/update"
+    TASKS_CANCEL = "tasks/cancel"
+
     # RPC methods the stateless modern lifecycle removes (MCP 2026-07-28, SEP-2575):
     # `initialize` is replaced by the per-request `_meta` envelope plus `server/discover`,
     # `logging/setLevel` by the envelope's `logLevel` member, and `ping` and the resource
@@ -62,6 +68,8 @@ module MCP
     # First message on a `subscriptions/listen` stream (SEP-2575): reports the subset
     # of requested notification types the server agreed to honor.
     NOTIFICATIONS_SUBSCRIPTIONS_ACKNOWLEDGED = "notifications/subscriptions/acknowledged"
+    # Task status changes (SEP-2663), delivered only on `subscriptions/listen` streams that asked for the task by id.
+    NOTIFICATIONS_TASKS = "notifications/tasks"
 
     class MissingRequiredCapabilityError < StandardError
       attr_reader :method
