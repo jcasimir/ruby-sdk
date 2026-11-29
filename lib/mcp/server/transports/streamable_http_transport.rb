@@ -64,6 +64,10 @@ module MCP
         # whatever `max_resource_subscription_bytes` is, including `nil`.
         MAX_RESOURCE_SUBSCRIPTION_URIS = 1_024
 
+        # Bound on the number of distinct task ids one `subscriptions/listen` request may name in `taskIds` (SEP-2663),
+        # for the same reason as `MAX_RESOURCE_SUBSCRIPTION_URIS`: the honored ids are held for the life of the stream.
+        MAX_TASK_SUBSCRIPTION_IDS = 1_024
+
         # Distinguishes "argument omitted, apply the secure default" from an explicit `nil` (opt out of expiry).
         UNSET_IDLE_TIMEOUT = Object.new.freeze
         private_constant :UNSET_IDLE_TIMEOUT
@@ -483,6 +487,11 @@ module MCP
           Methods::TOOLS_CALL => :name,
           Methods::RESOURCES_READ => :uri,
           Methods::PROMPTS_GET => :name,
+          # SEP-2663 Streamable HTTP routing: the client MUST set `Mcp-Name` to the task id, so intermediaries can route
+          # every request for a task to the instance holding it.
+          Methods::TASKS_GET => :taskId,
+          Methods::TASKS_UPDATE => :taskId,
+          Methods::TASKS_CANCEL => :taskId,
         }.freeze
         NAME_BEARING_METHODS = NAME_MEMBER_BY_METHOD.keys.freeze
 
@@ -524,6 +533,15 @@ module MCP
         # so `Server#init` advertises no `listChanged`/`subscribe` flags there.
         def delivers_notifications?
           !@stateless
+        end
+
+        # Delivers a `notifications/tasks` notification (SEP-2663) to the `subscriptions/listen` streams whose acknowledgement
+        # included the task's id, and nowhere else: unlike the list-changed notifications it is never broadcast to sessions,
+        # since it carries the task's result. Called by `MCP::Server` whenever a task changes.
+        #
+        # @api private
+        def notify_task_status(params)
+          deliver_to_listen_subscriptions(Methods::NOTIFICATIONS_TASKS, params)
         end
 
         def handle_request(request)
@@ -1519,11 +1537,23 @@ module MCP
             )
           end
 
-          if (problem = resource_subscriptions_problem(filter))
+          if (problem = resource_subscriptions_problem(filter) || task_ids_problem(filter))
             return json_rpc_error_response(
               status: 400,
               code: JsonRpcHandler::ErrorCode::INVALID_PARAMS,
               message: "Invalid params: subscriptions/listen #{problem}",
+              id: request_id,
+            )
+          end
+
+          # SEP-2663: a request for task status notifications from a client that does not declare the Tasks extension
+          # on that request MUST be refused with `-32021`.
+          if filter.key?(:taskIds) && @server.tasks && !Tasks.client_supports?(envelope.client_capabilities)
+            return json_rpc_error_response(
+              status: 400,
+              code: ErrorCodes::MISSING_REQUIRED_CLIENT_CAPABILITY,
+              message: "Missing required client capability",
+              data: { requiredCapabilities: Tasks.required_capabilities },
               id: request_id,
             )
           end
@@ -1651,15 +1681,16 @@ module MCP
             # delivery looks each notification's URI up in constant time, so neither the matching cost nor the lock hold grows with
             # the number of URIs a stream named. The entry does not keep the Array the acknowledgement echoes; that one lives only as long as
             # the host keeps this response body.
-            entry_filter = honored.reject { |name, _value| name == :resourceSubscriptions }
+            entry_filter = honored.reject { |name, _value| name == :resourceSubscriptions || name == :taskIds }
             resource_uris = Set.new(honored[:resourceSubscriptions] || []).freeze
+            task_ids = Set.new(honored[:taskIds] || []).freeze
 
             @mutex.synchronize do
               unless @max_listen_subscriptions && @listen_subscriptions.size >= @max_listen_subscriptions
                 # The expiry of the token that authenticated the listen request is kept with the stream
                 # so the keepalive loop and the delivery path can close the stream once that token expires.
                 subscription = {
-                  request_id: request_id, stream: stream, filter: entry_filter, resource_uris: resource_uris, active: false,
+                  request_id: request_id, stream: stream, filter: entry_filter, resource_uris: resource_uris, task_ids: task_ids, active: false,
                   write_mutex: Mutex.new, keepalive_wakeup: ConditionVariable.new,
                   expires_at: stream_token_expiry(auth_info),
                 }
@@ -1810,7 +1841,27 @@ module MCP
             honored[:resourceSubscriptions] = uris unless uris.empty?
           end
 
+          # SEP-2663: the acknowledgement lists the task ids the server agreed to send `notifications/tasks` for, which are
+          # the tasks that exist and that the requester may see; the field is omitted when none remain.
+          requested_task_ids = filter[:taskIds]
+          if requested_task_ids.is_a?(Array) && !requested_task_ids.empty?
+            task_ids = @server.subscribable_task_ids(requested_task_ids, auth_info: auth_info)
+            honored[:taskIds] = task_ids unless task_ids.empty?
+          end
+
           honored
+        end
+
+        # Checks a listen filter's `taskIds` (SEP-2663) against the schema, an optional array of strings, and against
+        # `MAX_TASK_SUBSCRIPTION_IDS`, returning the problem to report or `nil`.
+        def task_ids_problem(filter)
+          return unless filter.key?(:taskIds)
+
+          task_ids = filter[:taskIds]
+          return "`taskIds` must be an array of strings" unless task_ids.is_a?(Array) && task_ids.all? { |id| id.is_a?(String) }
+          return if task_ids.uniq.size <= MAX_TASK_SUBSCRIPTION_IDS
+
+          "`taskIds` exceeds #{MAX_TASK_SUBSCRIPTION_IDS} ids"
         end
 
         # Checks a listen filter's `resourceSubscriptions` against the schema, which types it as an optional array of strings,
@@ -1852,7 +1903,7 @@ module MCP
         # (not the requested one) enforces the MUST NOT-send-unrequested-types rule.
         def deliver_to_listen_subscriptions(method, params)
           field = LISTEN_FILTER_FIELDS[method]
-          return if field.nil? && method != Methods::NOTIFICATIONS_RESOURCES_UPDATED
+          return if field.nil? && method != Methods::NOTIFICATIONS_RESOURCES_UPDATED && method != Methods::NOTIFICATIONS_TASKS
 
           # Only the snapshot of active entries is taken under `@mutex`, one pass over the entries as before;
           # the matching and the stream writes happen outside it, so neither the number of URIs the streams named
@@ -1880,8 +1931,15 @@ module MCP
           end
 
           uri = params.is_a?(Hash) ? params[:uri] || params["uri"] : nil
+          task_id = params.is_a?(Hash) ? params[:taskId] || params["taskId"] : nil
           matched = candidates.select do |_key, subscription|
-            field ? subscription[:filter][field] : subscription[:resource_uris].include?(uri)
+            if field
+              subscription[:filter][field]
+            elsif method == Methods::NOTIFICATIONS_TASKS
+              subscription[:task_ids]&.include?(task_id)
+            else
+              subscription[:resource_uris].include?(uri)
+            end
           end
 
           matched.each do |subscription_key, subscription|
