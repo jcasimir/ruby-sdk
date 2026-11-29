@@ -18,6 +18,7 @@ module MCP
       PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
       METHOD_HEADER = "Mcp-Method"
       NAME_HEADER = "Mcp-Name"
+      TASK_METHODS = [MCP::Methods::TASKS_GET, MCP::Methods::TASKS_UPDATE, MCP::Methods::TASKS_CANCEL].freeze
       LAST_EVENT_ID_HEADER = "Last-Event-ID"
 
       # SEP-1699 reconnection tuning: the SSE `retry:` field from the server takes precedence;
@@ -813,8 +814,13 @@ module MCP
 
         metadata_headers = { METHOD_HEADER => method }
         if params.is_a?(Hash)
-          name = params[:name] || params["name"] unless method == MCP::Methods::RESOURCES_READ
-          name = params[:uri] || params["uri"] unless name.is_a?(String)
+          name = if TASK_METHODS.include?(method)
+            # SEP-2663: `tasks/*` requests are named by their task id, so intermediaries can route them.
+            params[:taskId] || params["taskId"]
+          else
+            name = params[:name] || params["name"] unless method == MCP::Methods::RESOURCES_READ
+            name.is_a?(String) ? name : params[:uri] || params["uri"]
+          end
           metadata_headers[NAME_HEADER] = encode_header_value(name) if name.is_a?(String)
 
           if method == MCP::Methods::TOOLS_CALL && (declarations = @mcp_param_declarations[params[:name] || params["name"]])

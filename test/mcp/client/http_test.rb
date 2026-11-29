@@ -182,6 +182,22 @@ module MCP
         client.send_request(request: request)
       end
 
+      def test_mcp_name_header_carries_the_task_id_for_tasks_methods
+        ["tasks/get", "tasks/update", "tasks/cancel"].each do |method|
+          stub_request(:post, url).with(
+            headers: { "Mcp-Method" => method, "Mcp-Name" => "task-123" },
+          ).to_return(
+            status: 200,
+            headers: { "Content-Type" => "application/json" },
+            body: { jsonrpc: "2.0", result: {} }.to_json,
+          )
+
+          client.send_request(request: { jsonrpc: "2.0", id: "test_id", method: method, params: { taskId: "task-123", name: "ignored" } })
+
+          assert_requested(:post, url, headers: { "Mcp-Method" => method, "Mcp-Name" => "task-123" })
+        end
+      end
+
       def test_mcp_method_and_name_headers_for_prompts_get
         request = {
           jsonrpc: "2.0",

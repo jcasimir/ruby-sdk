@@ -8,6 +8,7 @@ require_relative "client/http"
 require_relative "client/paginated_result"
 require_relative "client/skill_errors"
 require_relative "client/skills"
+require_relative "client/tasks"
 require_relative "client/tool"
 require_relative "result_type"
 
@@ -122,6 +123,8 @@ module MCP
 
     # The Skills extension methods (SEP-2640): `list_skills`, `get_skill`, `read_skill_resource`, `skills_capability`.
     include Skills
+    # The Tasks extension methods (SEP-2663): `get_task`, `update_task`, `cancel_task`, `await_task`.
+    include Tasks
 
     # Initializes a new MCP::Client instance.
     #
